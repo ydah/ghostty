@@ -975,6 +975,151 @@ test "zsh: missing resources" {
     try testing.expectEqual(0, env.count());
 }
 
+test "zsh: prompt marking preserves pure sentinel" {
+    const testing = std.testing;
+
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var res: TmpResourcesDir = try .init(testing.allocator, .zsh);
+    defer res.deinit();
+
+    const integration_path = try std.fmt.allocPrint(
+        alloc,
+        "{s}/ghostty-integration",
+        .{res.shell_path},
+    );
+    defer alloc.free(integration_path);
+
+    try runZshIntegrationPromptTest(alloc, res.path, integration_path,
+        \\setopt prompt_percent
+        \\GHOSTTY_SHELL_FEATURES=
+        \\precmd_functions=(_ghostty_deferred_init)
+        \\PS1=$'left\n%{\r%}pure\nright'
+        \\PS2='> '
+        \\_ghostty_deferred_init
+        \\local mark1=$'%{\e]133;A;cl=line\a%}'
+        \\local mark2=$'%{\e]133;A;k=s\a%}'
+        \\local markB=$'%{\e]133;B\a%}'
+        \\local expected_ps1="${mark1}left"$'\n%{\r%}'"${mark2}pure"$'\n'"${mark2}right${markB}"
+        \\local expected_ps2="${mark2}> ${markB}"
+        \\[[ $PS1 == $expected_ps1 ]] || {
+        \\    print -ru2 -- "unexpected PS1: ${(qqq)PS1}"
+        \\    exit 1
+        \\}
+        \\[[ $PS2 == $expected_ps2 ]] || {
+        \\    print -ru2 -- "unexpected PS2: ${(qqq)PS2}"
+        \\    exit 1
+        \\}
+    );
+}
+
+test "zsh: prompt marking preserves literal placeholder" {
+    const testing = std.testing;
+
+    var arena = ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    var res: TmpResourcesDir = try .init(testing.allocator, .zsh);
+    defer res.deinit();
+
+    const integration_path = try std.fmt.allocPrint(
+        alloc,
+        "{s}/ghostty-integration",
+        .{res.shell_path},
+    );
+    defer alloc.free(integration_path);
+
+    try runZshIntegrationPromptTest(alloc, res.path, integration_path,
+        \\setopt prompt_percent
+        \\GHOSTTY_SHELL_FEATURES=
+        \\precmd_functions=(_ghostty_deferred_init)
+        \\local placeholder=$'\x1fghostty_prompt_newline\x1f'
+        \\PS1="left${placeholder}"$'\n%{\r%}pure\nright'
+        \\PS2='> '
+        \\_ghostty_deferred_init
+        \\local mark1=$'%{\e]133;A;cl=line\a%}'
+        \\local mark2=$'%{\e]133;A;k=s\a%}'
+        \\local markB=$'%{\e]133;B\a%}'
+        \\local expected_ps1="${mark1}left${placeholder}"$'\n%{\r%}'"${mark2}pure"$'\n'"${mark2}right${markB}"
+        \\[[ $PS1 == $expected_ps1 ]] || {
+        \\    print -ru2 -- "unexpected PS1 with literal placeholder: ${(qqq)PS1}"
+        \\    exit 1
+        \\}
+        \\[[ $PS1 == *$placeholder* ]] || {
+        \\    print -ru2 -- "placeholder lost: ${(qqq)PS1}"
+        \\    exit 1
+        \\}
+    );
+}
+
+fn runZshIntegrationPromptTest(
+    allocator: Allocator,
+    home_dir: []const u8,
+    integration_path: []const u8,
+    body: []const u8,
+) !void {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const path_env = try std.fmt.allocPrint(
+        allocator,
+        "PATH={s}",
+        .{std.posix.getenv("PATH") orelse "/usr/bin:/bin"},
+    );
+    defer allocator.free(path_env);
+
+    const home_env = try std.fmt.allocPrint(allocator, "HOME={s}", .{home_dir});
+    defer allocator.free(home_env);
+
+    const zdotdir_env = try std.fmt.allocPrint(allocator, "ZDOTDIR={s}", .{home_dir});
+    defer allocator.free(zdotdir_env);
+
+    const script = try std.mem.concat(allocator, u8, &.{
+        \\builtin emulate -L zsh -o no_aliases
+        \\source "$1"
+        \\
+        ,
+        body,
+        "\n",
+    });
+    defer allocator.free(script);
+
+    const run = std.process.Child.run(.{
+        .allocator = allocator,
+        .argv = &.{
+            "env",
+            "-i",
+            path_env,
+            home_env,
+            zdotdir_env,
+            "TERM=dumb",
+            "zsh",
+            "-ic",
+            script,
+            "ghostty-shell-integration-test",
+            integration_path,
+        },
+        .max_output_bytes = 64 * 1024,
+    }) catch |err| switch (err) {
+        error.FileNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer allocator.free(run.stdout);
+    defer allocator.free(run.stderr);
+
+    switch (run.term) {
+        .Exited => |code| {
+            if (code == 0) return;
+        },
+        else => {},
+    }
+
+    std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ run.stdout, run.stderr });
+    return error.TestUnexpectedResult;
+}
+
 /// Test helper that creates a temporary resources directory with shell integration paths.
 const TmpResourcesDir = struct {
     allocator: Allocator,
@@ -1008,6 +1153,10 @@ const TmpResourcesDir = struct {
             .bash => try tmp_dir.dir.writeFile(.{
                 .sub_path = "shell-integration/bash/ghostty.bash",
                 .data = "",
+            }),
+            .zsh => try tmp_dir.dir.writeFile(.{
+                .sub_path = "shell-integration/zsh/ghostty-integration",
+                .data = @embedFile("../shell-integration/zsh/ghostty-integration"),
             }),
             else => {},
         }

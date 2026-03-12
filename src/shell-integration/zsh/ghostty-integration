@@ -90,6 +90,34 @@ _entrypoint() {
     precmd_functions+=(_ghostty_deferred_init)
 }
 
+_ghostty_mark_newlines() {
+    builtin emulate -L zsh -o no_warn_create_global -o no_aliases
+
+    builtin local mark2=$1
+    builtin local input=$2
+    builtin local prompt_newline=$'\n%{\r%}'
+    builtin local placeholder=$'\x1fghostty_prompt_newline\x1f'
+    builtin local -i placeholder_id=1
+
+    # Some prompts, such as pure, use \n%{\r%} as a sentinel when
+    # rebuilding the prompt. Preserve that exact sequence so those prompts
+    # can continue stripping the previous preprompt before rendering a new
+    # one.
+    #
+    # Use a placeholder that does not already exist in the prompt:
+    # 1. Temporarily replace \n%{\r%} with the placeholder
+    # 2. Mark all remaining \n with mark2
+    # 3. Restore \n%{\r%} with mark2 appended
+    while [[ $input == *$placeholder* ]]; do
+        placeholder=$'\x1fghostty_prompt_newline_'${placeholder_id}$'\x1f'
+        (( ++placeholder_id ))
+    done
+
+    builtin local result=${input//$prompt_newline/$placeholder}
+    result=${result//$'\n'/$'\n'${mark2}}
+    builtin print -r -- "${result//$placeholder/$prompt_newline${mark2}}"
+}
+
 _ghostty_deferred_init() {
     builtin emulate -L zsh -o no_warn_create_global -o no_aliases
 
@@ -148,10 +176,11 @@ _ghostty_deferred_init() {
                 if [[ $PS1 == ${mark1}$'\n'* ]]; then
                     builtin local rest=${PS1#${mark1}$'\n'}
                     if [[ $rest == *$'\n'* ]]; then
-                        PS1=${mark1}$'\n'${rest//$'\n'/$'\n'${mark2}}
+                        rest=$(_ghostty_mark_newlines "$mark2" "$rest")
+                        PS1=${mark1}$'\n'${rest}
                     fi
                 elif [[ $PS1 == *$'\n'* ]]; then
-                    PS1=${PS1//$'\n'/$'\n'${mark2}}
+                    PS1=$(_ghostty_mark_newlines "$mark2" "$PS1")
                 fi
 
                 # PS2 mark is needed when clearing the prompt on resize
